@@ -234,6 +234,17 @@ class Refusals(Base):
         self.assertEqual(self.u.running(), D[1])
         self.assertIn("fingerprint", self.u.public()["last_result"]["detail"])
 
+    def test_failed_download_says_to_check_the_connection_or_the_registry_login(self):
+        self.u.install_v1(self)
+        self.u.release("1.1.0", 2)
+        self.u.run("check")
+        r = self.u.run("upgrade", extra={"FAKE_DOCKER_OFFLINE": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.u.running(), D[1])
+        detail = self.u.public()["last_result"]["detail"]
+        self.assertIn("internet connection", detail)
+        self.assertIn("registry login", detail)
+
     def test_manifest_for_another_image_is_refused(self):
         self.u.install_v1(self)
         self.u.release("1.1.0", 2)

@@ -205,7 +205,7 @@ class Docker:
     def pull(self, ref):
         rc, out = self.run([self.bin, "pull", "--quiet", ref], timeout=1800)
         if rc != 0:
-            raise UpdateError("Could not download the new version. Check the internet connection and try again.")
+            raise UpdateError("Could not download the new version. Check the internet connection or the registry login, then try again.")
 
     def has_image(self, ref):
         return self.run([self.bin, "image", "inspect", "--format", "{{.Id}}", ref])[0] == 0
