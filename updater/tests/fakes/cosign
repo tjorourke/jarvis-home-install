@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""A fake `cosign` for the updater tests. A blob "signature" (the bundle) is sha256(file) + ":" + sha256(public key file); an image is
+signed when its digest is listed in $FAKE_COSIGN_SIGNED (one per line). Anything else fails, like a wrong or missing signature."""
+import hashlib, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+def h(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+key = a[a.index("--key") + 1]
+if a[0] == "verify-blob":
+    bundle = a[a.index("--bundle") + 1]
+    ok = Path(bundle).read_text().strip() == h(a[-1]) + ":" + h(key)
+    sys.exit(0 if ok else 1)
+if a[0] == "verify":
+    signed = Path(os.environ["FAKE_COSIGN_SIGNED"]).read_text().split()
+    sys.exit(0 if a[-1].split("@", 1)[1] in signed else 1)
+sys.exit(2)

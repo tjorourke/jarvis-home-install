@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""A fake `docker` for the updater tests. State lives in $FAKE_DOCKER_STATE (JSON). It behaves like Docker for the handful of commands
+the updater uses, and like a reboot with --restart unless-stopped: containers stay as they were when the process died.
+Registry entries (state["registry"][digest]) may say: broken (the app never gets healthy), mismatch (the download has another digest),
+migrates (starting it moves the data to schema 2 and changes the notes, as a real migration would)."""
+import json, os, sys
+from pathlib import Path
+P = Path(os.environ["FAKE_DOCKER_STATE"])
+st = json.loads(P.read_text())
+a = sys.argv[1:]
+st.setdefault("calls", []).append(a)
+def save():
+    tmp = P.with_suffix(".tmp"); tmp.write_text(json.dumps(st)); os.replace(tmp, P)
+def out(s="", rc=0):
+    save(); sys.stdout.write(s); sys.exit(rc)
+def digest(ref): return ref.split("@", 1)[1] if "@" in ref else ""
+if a[:2] == ["pull", "--quiet"]:
+    ref = a[2]
+    if os.environ.get("FAKE_DOCKER_OFFLINE") == "1" or digest(ref) not in st["registry"]:
+        out("error pulling", 1)
+    if ref not in st["images"]: st["images"].append(ref)
+    out(ref + "\n")
+if a[:2] == ["image", "inspect"]:
+    ref, fmt = a[-1], a[3]
+    if ref not in st["images"]: out("No such image", 1)
+    if "RepoDigests" in fmt:
+        e = st["registry"].get(digest(ref), {})
+        real = ref.split("@")[0] + "@sha256:" + "f" * 64 if e.get("mismatch") else ref
+        out(json.dumps([real]) + "\n")
+    out("sha256:id\n")
+if a[0] == "inspect":
+    name, fmt = a[-1], a[2]
+    c = st["containers"].get(name)
+    if not c: out("No such container", 1)
+    if "Config.Image" in fmt: out("%s|%s\n" % (c["image"], "true" if c["running"] else "false"))
+    out("%s|%d\n" % ("running" if c["running"] else "exited", c.get("restarts", 0)))
+if a[:2] == ["rm", "-f"]:
+    st["containers"].pop(a[2], None); out()
+if a[0] == "run":
+    name = a[a.index("--name") + 1]; ref = a[-1]
+    if ref not in st["images"]: out("Unable to find image", 1)
+    if name in st["containers"]: out("Conflict. The container name is already in use", 1)
+    e = st["registry"].get(digest(ref), {})
+    st["containers"][name] = {"image": ref, "running": True, "restarts": 0, "args": a}
+    if e.get("migrates"):
+        root = Path(os.environ["FAKE_DATA_ROOT"])
+        (root / "state" / "schema.json").write_text(json.dumps({"data_schema": 2}))
+        (root / "state" / "notes" / "shopping.md").write_text("MIGRATED BY NEW VERSION\n")
+    out("cid\n")
+if a[:2] == ["image", "ls"]:
+    repo = a[-1]; out("".join(r + "\n" for r in st["images"] if r.startswith(repo + "@")))
+if a[:2] == ["image", "rm"]:
+    if a[2] in st["images"]: st["images"].remove(a[2])
+    out()
+if a[0] == "create":
+    st["containers"][a[a.index("--name") + 1]] = {"image": a[-2], "running": False, "restarts": 0}; out("cid\n")
+if a[0] == "cp":
+    d = Path(a[2]); d.mkdir(parents=True); (d / "setup.sh").write_text("#!/bin/sh\n"); out()
+out("fake docker: unknown command %s" % a, 2)

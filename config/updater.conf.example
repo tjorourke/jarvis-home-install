@@ -1,0 +1,13 @@
+# Jarvis updater settings (/etc/jarvis/updater.conf). No secrets here. install.sh writes this file once and keeps your edits.
+# Where signed releases are published (a release manifest and its signature bundle).
+MANIFEST_URL=https://github.com/tjorourke/jarvis-home-install/releases/latest/download/manifest.json
+# The only image the updater will run. A manifest that names any other image is refused.
+IMAGE_REPO=ghcr.io/tjorourke/jarvis-home-wall
+# The pinned public key that every release must be signed with.
+COSIGN_PUB=/etc/jarvis/cosign.pub
+# 1 = install new versions by themselves after the check. 0 = only show "New version available" in Settings.
+AUTO_UPGRADE=0
+CHECK_HOURS=6
+# The wall user (uid:gid). The app runs as this user so it can use the microphone and speaker through PipeWire.
+RUN_USER=@RUN_USER@
+TZ=Europe/London

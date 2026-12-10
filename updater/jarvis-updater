@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+"""Jarvis updater: installs, upgrades and rolls back the Jarvis app container on the wall unit. Python standard library only.
+
+It runs on the host as root (systemd unit jarvis-updater.service), never inside the app container, so a broken app image cannot break
+the thing that repairs it. The app container never gets the Docker socket: the Settings screen writes a small request file into
+REQUESTS_DIR and reads PUBLIC_DIR/status.json, and this program does the work.
+
+Every change follows the same journaled steps. Before each step the journal (STATE_DIR/state.json) is written atomically (temp file,
+fsync, rename, fsync the folder), so a power cut at any point leaves a record of exactly where it stopped:
+
+    verify manifest signature -> pull by digest -> verify image signature -> snapshot data -> switch -> health check -> commit
+                                                                                                   (any failure: roll back)
+
+On start (boot) `recover` runs first: if the journal shows a change in flight, it finishes the rollback to the last known-good version
+(and puts the data snapshot back if the data schema changed), then makes sure that version is running. Rollback needs no network:
+the current and previous images are never pruned.
+
+Commands:
+  jarvis-updater daemon            recover, then serve requests and check for updates on a timer (the systemd service)
+  jarvis-updater recover           boot recovery only
+  jarvis-updater check             fetch and verify the release manifest; record whether a newer version exists
+  jarvis-updater upgrade           install the newest verified release (also the first install)
+  jarvis-updater rollback          go back to the previous version
+  jarvis-updater status            print the public status as JSON
+  jarvis-updater install-host      copy the host files (kiosk, audio watcher, watchdog) out of the running image and install them
+
+Config: /etc/jarvis/updater.conf (KEY=VALUE, see DEFAULTS). Nothing secret is read, logged or written by this program.
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+UPDATER_VERSION = "1"
+JOURNAL_SCHEMA = 1
+
+DEFAULTS = {
+    "MANIFEST_URL": "https://github.com/tjorourke/jarvis-home-install/releases/latest/download/manifest.json",
+    "IMAGE_REPO": "ghcr.io/tjorourke/jarvis-home-wall",
+    "COSIGN_PUB": "/etc/jarvis/cosign.pub",
+    "COSIGN": "cosign",
+    "COSIGN_EXTRA": "",                         # image verify only, tests only (for example --allow-http-registry for a local registry)
+    "DOCKER": "docker",
+    "SIGNER": "cosign",                         # the one place a different signature scheme (for example ML-DSA) plugs in
+    "STATE_DIR": "/var/lib/jarvis/updater",
+    "DATA_ROOT": "/var/lib/jarvis",
+    "DATA_DIRS": "state data profiles",         # folders under DATA_ROOT that are snapshotted before a change
+    "SNAPSHOT_SKIP": "data/tts-cache data/tts-cache-test data/line-cache data/music-cache",   # caches: rebuilt, never worth a snapshot
+    "BACKUPS_KEEP": "3",
+    "ENV_DIR": "/etc/jarvis/env",               # holds jarvis.env, mounted into the app (it saves keys from Settings)
+    "RUN_DIR": "/run/jarvis",                   # shared with the watchdog: the busy flag that pauses it during a change
+    "HOST_DIR": "/opt/jarvis/host",
+    "CONTAINER": "jarvis",
+    "NETWORK": "host",                          # host: the kiosk, watchdog and audio watcher reach 127.0.0.1:8080
+    "PUBLISH": "",                              # tests on a laptop: for example 127.0.0.1:8147:8147 (with NETWORK=bridge)
+    "PORT": "8080",
+    "BIND_HOST": "127.0.0.1",
+    "RUN_USER": "",                             # uid:gid of the wall user (needed to reach its PipeWire for the microphone)
+    "PULSE": "1",                               # mount the wall user's PipeWire/Pulse socket
+    "READ_ONLY": "1",
+    "TZ": "Europe/London",
+    "HEALTH_URL": "http://127.0.0.1:8080/api/health",
+    "HEALTH_MODE": "http",                      # http: ask HEALTH_URL from the host. exec: ask from inside the container (bridge networks)
+    "HEALTH_SECONDS": "90",
+    "HEALTH_OK_IN_A_ROW": "3",
+    "HEALTH_INTERVAL": "3",
+    "CHECK_HOURS": "6",
+    "AUTO_UPGRADE": "0",
+    "REQUEST_POLL": "2",
+    "SKIP_IMAGE_VERIFY": "0",                   # never set on a unit; only the unit tests with no cosign at all
+}
+
+VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+IDLE = "idle"
+# The journal phases, in order. Anything up to and including "snapshotted" never touched the running container.
+PHASES = ("verified", "pulled", "image_verified", "snapshotted", "switching", "health_check", "rolling_back")
+SAFE_PHASES = ("verified", "pulled", "image_verified", "snapshotted")
+REQUEST_ACTIONS = ("check", "upgrade", "rollback", "power")
+POWER_ACTIONS = ("shutdown", "reboot", "restart-jarvis")
+HISTORY_KEEP = 20
+
+
+class UpdateError(Exception):
+    """A refused or failed step. The message is plain and safe to show on the wall."""
+
+
+# ---- small helpers ----------------------------------------------------------------------------------------------------------------
+def load_config(path=None, env=None):
+    env = os.environ if env is None else env
+    cfg = dict(DEFAULTS)
+    p = Path(path or env.get("JARVIS_UPDATER_CONF") or "/etc/jarvis/updater.conf")
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip("\"'")
+    for k in DEFAULTS:                                     # an environment value wins (tests, one-off runs)
+        if ("JARVIS_UPDATER_" + k) in env:
+            cfg[k] = env["JARVIS_UPDATER_" + k]
+    return cfg
+
+
+def now():
+    return time.time()
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fsync_dir(d):
+    try:
+        fd = os.open(str(d), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data, mode=0o644):
+    """Write temp, fsync, rename, fsync the folder: after a power cut the file is either the old one or the new one, never half."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        fsync_dir(path.parent)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def version_key(v):
+    m = VERSION_RE.match(str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1)
+
+
+def log(msg):
+    sys.stderr.write("jarvis-updater: %s\n" % msg)
+    sys.stderr.flush()
+
+
+def crash_point(name):
+    """Tests only: JARVIS_UPDATER_CRASH_AT=<name> ends the process at once, like a power cut (no cleanup, no finally blocks)."""
+    if os.environ.get("JARVIS_UPDATER_CRASH_AT") == name:
+        os._exit(137)
+
+
+# ---- signatures (the one swappable place) ------------------------------------------------------------------------------------------
+class CosignVerifier:
+    """Key-pair cosign, verified fully offline against the pinned public key (no transparency log, no network for the key).
+    A post-quantum scheme (for example ML-DSA) would be another class with the same two methods, picked by SIGNER in the config."""
+
+    def __init__(self, cfg, run):
+        self.cfg, self.run = cfg, run
+
+
+    def verify_blob(self, path, bundle):
+        pub = self.cfg["COSIGN_PUB"]
+        if not Path(pub).is_file() or "PLACEHOLDER" in Path(pub).read_text(errors="replace"):
+            raise UpdateError("No release signing key is installed yet, so updates are refused.")
+        rc, out = self.run([self.cfg["COSIGN"], "verify-blob", "--key", pub, "--bundle", str(bundle), "--insecure-ignore-tlog=true", str(path)])
+        if rc != 0:
+            raise UpdateError("The release information failed its signature check, so it was refused.")
+
+    def verify_image(self, ref):
+        if self.cfg.get("SKIP_IMAGE_VERIFY") == "1":
+            return
+        pub = self.cfg["COSIGN_PUB"]
+        rc, out = self.run([self.cfg["COSIGN"], "verify"] + self.cfg["COSIGN_EXTRA"].split() + ["--key", pub, "--insecure-ignore-tlog=true", ref])
+        if rc != 0:
+            raise UpdateError("The new version failed its signature check, so it was refused.")
+
+
+VERIFIERS = {"cosign": CosignVerifier}
+
+
+# ---- the container runtime --------------------------------------------------------------------------------------------------------
+class Docker:
+    def __init__(self, cfg, run):
+        self.cfg, self.run, self.bin = cfg, run, cfg["DOCKER"]
+
+    def pull(self, ref):
+        rc, out = self.run([self.bin, "pull", "--quiet", ref], timeout=1800)
+        if rc != 0:
+            raise UpdateError("Could not download the new version. Check the internet connection and try again.")
+
+    def has_image(self, ref):
+        return self.run([self.bin, "image", "inspect", "--format", "{{.Id}}", ref])[0] == 0
+
+    def repo_digests(self, ref):
+        rc, out = self.run([self.bin, "image", "inspect", "--format", "{{json .RepoDigests}}", ref])
+        try:
+            return json.loads(out) if rc == 0 else []
+        except ValueError:
+            return []
+
+    def running_image(self, name):
+        """(image ref the container was created from, running?) or (None, False) when there is no such container."""
+        rc, out = self.run([self.bin, "inspect", "--format", "{{.Config.Image}}|{{.State.Running}}", name])
+        if rc != 0 or "|" not in out:
+            return None, False
+        ref, running = out.strip().rsplit("|", 1)
+        return ref, running == "true"
+
+    def remove(self, name):
+        self.run([self.bin, "rm", "-f", name], timeout=120)
+
+    def start(self, name, ref, args):
+        rc, out = self.run([self.bin, "run", "-d", "--name", name] + args + [ref], timeout=300)
+        if rc != 0:
+            raise UpdateError("The new version would not start.")
+
+    def health_status(self, name):
+        rc, out = self.run([self.bin, "inspect", "--format", "{{.State.Status}}|{{.RestartCount}}", name])
+        return out.strip() if rc == 0 else ""
+
+    def images(self, repo):
+        rc, out = self.run([self.bin, "image", "ls", "--digests", "--format", "{{.Repository}}@{{.Digest}}", repo])
+        return [l.strip() for l in out.splitlines() if l.strip().startswith(repo + "@sha256:")] if rc == 0 else []
+
+    def remove_image(self, ref):
+        self.run([self.bin, "image", "rm", ref], timeout=120)
+
+    def copy_out(self, ref, src, dest):
+        tmpname = "jarvis-hostcopy"
+        self.run([self.bin, "rm", "-f", tmpname])
+        rc, out = self.run([self.bin, "create", "--name", tmpname, ref, "true"])
+        if rc != 0:
+            raise UpdateError("Could not open the image to copy the host files.")
+        try:
+            rc, out = self.run([self.bin, "cp", tmpname + ":" + src, str(dest)], timeout=300)
+            if rc != 0:
+                raise UpdateError("Could not copy the host files out of the image.")
+        finally:
+            self.run([self.bin, "rm", "-f", tmpname])
+
+
+def run_cmd(argv, timeout=120):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, type(e).__name__
+
+
+def http_get(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "jarvis-updater/" + UPDATER_VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise UpdateError("The release information is too big.")
+    return data
+
+
+# ---- the updater --------------------------------------------------------------------------------------------------------------------
+class Updater:
+    def __init__(self, cfg, run=run_cmd, fetch=http_get, health=None, clock=now, sleep=time.sleep):
+        self.cfg, self.run, self.fetch, self.clock, self.sleep = cfg, run, fetch, clock, sleep
+        self.docker = Docker(cfg, run)
+        self.verifier = VERIFIERS[cfg.get("SIGNER", "cosign")](cfg, run)
+        self.health_probe = health or (self._exec_health if cfg.get("HEALTH_MODE") == "exec" else self._http_health)
+        self.dir = Path(cfg["STATE_DIR"])
+        self.public_dir = self.dir / "public"
+        self.requests_dir = self.dir / "requests"
+        self.manifests_dir = self.dir / "manifests"
+        self.backups_dir = Path(cfg["DATA_ROOT"]) / "backups"
+        self.journal_path = self.dir / "state.json"
+        self.repo = cfg["IMAGE_REPO"]
+
+    # ---- journal -------------------------------------------------------------------------------------------------------------------
+    def load(self):
+        try:
+            s = json.loads(self.journal_path.read_text(encoding="utf-8"))
+            if isinstance(s, dict):
+                s.setdefault("history", [])
+                s.setdefault("phase", IDLE)
+                return s
+        except (OSError, ValueError):
+            pass
+        return {"schema": JOURNAL_SCHEMA, "phase": IDLE, "current": None, "previous": None, "target": None, "old": None,
+                "snapshot": None, "kind": None, "history": [], "available": None, "checked_at": None, "check_error": None,
+                "progress": None, "last_result": None}
+
+    def save(self, s):
+        atomic_write(self.journal_path, json.dumps(s, indent=1, sort_keys=True), 0o600)
+        self.publish(s)
+
+    def journal(self, s, phase, **extra):
+        s["phase"] = phase
+        s.update(extra)
+        labels = {"verified": (1, "Checking the new version"), "pulled": (2, "Downloading"), "image_verified": (3, "Checking the download"),
+                  "snapshotted": (4, "Saving a copy of your data"), "switching": (5, "Starting the new version"),
+                  "health_check": (6, "Making sure it works"), "rolling_back": (6, "Going back to the version that worked")}
+        step = labels.get(phase)
+        s["progress"] = {"step": step[0], "of": 6, "label": step[1], "kind": s.get("kind")} if step else None
+        self.save(s)
+        crash_point(phase)
+
+    def history(self, s, action, result, detail="", frm=None, to=None):
+        s["history"] = ([{"at": iso(self.clock()), "action": action, "result": result, "detail": detail,
+                          "from": (frm or {}).get("version"), "to": (to or {}).get("version")}] + s.get("history", []))[:HISTORY_KEEP]
+        s["last_result"] = s["history"][0]
+
+    def publish(self, s):
+        """What the Settings screen may see. No paths, no secrets, nothing it could use to choose an image."""
+        cur, prev, av = s.get("current"), s.get("previous"), s.get("available")
+        newer = bool(av and (not cur or version_key(av.get("version")) > version_key(cur.get("version"))))
+        view = {
+            "mode": "container",
+            "updater": UPDATER_VERSION,
+            "current": {"version": cur["version"], "installed_at": cur.get("installed_at")} if cur else None,
+            "previous": {"version": prev["version"]} if prev else None,
+            "available": {"version": av["version"], "notes": str(av.get("notes", ""))[:2000], "published": av.get("published")} if newer else None,
+            "busy": s.get("phase", IDLE) != IDLE,
+            "phase": s.get("phase", IDLE),
+            "progress": s.get("progress"),
+            "last_result": s.get("last_result"),
+            "history": s.get("history", [])[:10],
+            "checked_at": s.get("checked_at"),
+            "check_error": s.get("check_error"),
+            "auto_upgrade": self.cfg.get("AUTO_UPGRADE") == "1",
+            "can_rollback": bool(prev) and s.get("phase", IDLE) == IDLE,
+        }
+        try:
+            atomic_write(self.public_dir / "status.json", json.dumps(view, indent=1), 0o644)
+        except OSError as e:
+            log("could not write the public status: %s" % type(e).__name__)
+
+    # ---- busy flag for the watchdog -------------------------------------------------------------------------------------------------
+    def busy(self, on):
+        flag = Path(self.cfg["RUN_DIR"]) / "updating"
+        try:
+            if on:
+                flag.parent.mkdir(parents=True, exist_ok=True)
+                flag.write_text(str(int(self.clock())))
+            elif flag.exists():
+                flag.unlink()
+        except OSError:
+            pass
+
+    # ---- manifest ---------------------------------------------------------------------------------------------------------------
+    def check(self):
+        """Fetch the manifest and its signature bundle, verify them, and remember the newest release. Never installs anything."""
+        s = self.load()
+        s["checked_at"] = iso(self.clock())
+        try:
+            url = self.cfg["MANIFEST_URL"]
+            raw = self.fetch(url)
+            bundle = self.fetch(url + ".bundle")
+            m = self.verify_manifest_bytes(raw, bundle)
+            self.manifests_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(self.manifests_dir / "available.json", raw, 0o600)
+            atomic_write(self.manifests_dir / "available.json.bundle", bundle, 0o600)
+            s["available"] = {k: m[k] for k in ("version", "digest", "data_schema", "notes", "published") if k in m}
+            s["check_error"] = None
+        except UpdateError as e:
+            s["check_error"] = str(e)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            s["check_error"] = "Could not reach the update server (%s)." % type(e).__name__
+        self.save(s)
+        return s
+
+    def verify_manifest_bytes(self, raw, bundle):
+        with tempfile.TemporaryDirectory(prefix="jarvis-manifest-") as t:
+            mp, bp = Path(t) / "manifest.json", Path(t) / "manifest.json.bundle"
+            mp.write_bytes(raw)
+            bp.write_bytes(bundle)
+            self.verifier.verify_blob(mp, bp)
+        try:
+            m = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise UpdateError("The release information is not readable.")
+        return self.validate_manifest(m)
+
+    def validate_manifest(self, m):
+        if not isinstance(m, dict):
+            raise UpdateError("The release information is not readable.")
+        if not VERSION_RE.match(str(m.get("version", ""))):
+            raise UpdateError("The release information has no valid version.")
+        if not DIGEST_RE.match(str(m.get("digest", ""))):
+            raise UpdateError("The release information has no valid image fingerprint.")
+        if m.get("image") and m["image"] != self.repo:
+            raise UpdateError("The release points at a different image, so it was refused.")
+        try:
+            m["data_schema"] = int(m.get("data_schema", 1))
+        except (TypeError, ValueError):
+            raise UpdateError("The release information has no valid data version.")
+        return m
+
+    # ---- container args -------------------------------------------------------------------------------------------------------------
+    def container_args(self, target):
+        c, root = self.cfg, c_root(self.cfg)
+        port = c["PORT"]
+        args = ["--restart", "unless-stopped", "--init", "--stop-timeout", "20",
+                "--label", "jarvis.version=" + target["version"], "--label", "jarvis.managed-by=jarvis-updater",
+                "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+                "--security-opt", "no-new-privileges", "--cap-drop", "ALL"]
+        if c["NETWORK"]:
+            args += ["--network", c["NETWORK"]]
+        if c["PUBLISH"]:
+            args += ["-p", c["PUBLISH"]]
+        if c["RUN_USER"]:
+            args += ["--user", c["RUN_USER"]]
+        if c["READ_ONLY"] == "1":
+            args += ["--read-only", "--tmpfs", "/tmp:rw,size=64m"]
+        env = {"HOST": c["BIND_HOST"], "PORT": port, "TZ": c["TZ"], "JARVIS_MODE": "container",
+               "JARVIS_ENV": "/config/jarvis.env", "JARVIS_STATE": root + "/state", "JARVIS_DATA": root + "/data",
+               "JARVIS_PROFILES": root + "/profiles", "JARVIS_UPDATER_DIR": "/run/jarvis-updater", "JR_RUN": "/run/jarvis",
+               "JARVIS_HEARTBEAT_FILE": "/run/jarvis/heartbeat", "JARVIS_HOST_REQUESTS": "/run/jarvis-updater/requests",
+               "JARVIS_VERSION": target["version"]}
+        vols = [(c["ENV_DIR"], "/config", "rw"),
+                (root + "/state", root + "/state", "rw"), (root + "/data", root + "/data", "rw"), (root + "/profiles", root + "/profiles", "rw"),
+                (str(self.public_dir), "/run/jarvis-updater/public", "ro"), (str(self.requests_dir), "/run/jarvis-updater/requests", "rw"),
+                (c["RUN_DIR"], "/run/jarvis", "rw")]
+        if c["PULSE"] == "1" and c["RUN_USER"]:
+            uid = c["RUN_USER"].split(":")[0]
+            pulse = "/run/user/%s/pulse" % uid
+            vols.append((pulse, pulse, "rw"))
+            env.update({"PULSE_SERVER": "unix:%s/native" % pulse, "XDG_RUNTIME_DIR": "/run/user/%s" % uid})
+        for k in sorted(env):
+            args += ["-e", "%s=%s" % (k, env[k])]
+        for src, dst, mode in vols:
+            args += ["-v", "%s:%s:%s" % (src, dst, mode)]
+        return args
+
+    def ref(self, rel):
+        return "%s@%s" % (self.repo, rel["digest"])
+
+    # ---- data snapshots -------------------------------------------------------------------------------------------------------------
+    def data_schema(self):
+        try:
+            return int(json.loads((Path(self.cfg["DATA_ROOT"]) / "state" / "schema.json").read_text())["data_schema"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+
+    def snapshot(self, label):
+        root = Path(self.cfg["DATA_ROOT"])
+        skip = {root / p for p in self.cfg["SNAPSHOT_SKIP"].split()}
+        name = "%s-%s" % (re.sub(r"[^A-Za-z0-9.]", "_", label), time.strftime("%Y%m%d-%H%M%S", time.gmtime(self.clock())))
+        final, n = self.backups_dir / name, 1
+        while final.exists():                              # two changes in the same second
+            n += 1
+            final = self.backups_dir / ("%s-%d" % (name, n))
+        partial = self.backups_dir / (final.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir(parents=True)
+
+        def ignore(dirpath, names):
+            return [n for n in names if Path(dirpath) / n in skip]
+        for d in self.cfg["DATA_DIRS"].split():
+            if (root / d).is_dir():
+                shutil.copytree(root / d, partial / d, symlinks=True, ignore=ignore)
+        atomic_write(partial / "SNAPSHOT.json", json.dumps({"label": label, "at": iso(self.clock()), "data_schema": self.data_schema()}))
+        fsync_dir(partial)
+        crash_point("snapshot_mid")
+        os.replace(partial, final)
+        fsync_dir(self.backups_dir)
+        return str(final)
+
+    def restore(self, snap):
+        """Put a snapshot back. Safe to run again after a power cut part-way: each folder is swapped in whole."""
+        root, snap = Path(self.cfg["DATA_ROOT"]), Path(snap)
+        if not (snap / "SNAPSHOT.json").is_file():
+            raise UpdateError("The saved copy of the data is missing.")
+        for d in self.cfg["DATA_DIRS"].split():
+            src, live = snap / d, root / d
+            incoming, outgoing = root / (d + ".restoring"), root / (d + ".replaced")
+            shutil.rmtree(incoming, ignore_errors=True)
+            if not src.is_dir():
+                continue
+            shutil.copytree(src, incoming, symlinks=True)
+            # Keep the caches the snapshot skipped (they were never copied, so carry them across).
+            for p in self.cfg["SNAPSHOT_SKIP"].split():
+                parts = Path(p).parts
+                if parts and parts[0] == d and (live.joinpath(*parts[1:])).exists() and not incoming.joinpath(*parts[1:]).exists():
+                    shutil.move(str(live.joinpath(*parts[1:])), str(incoming.joinpath(*parts[1:])))
+            fsync_dir(root)
+            shutil.rmtree(outgoing, ignore_errors=True)
+            if live.exists():
+                os.replace(live, outgoing)
+            os.replace(incoming, live)
+            fsync_dir(root)
+            shutil.rmtree(outgoing, ignore_errors=True)
+            crash_point("restore_mid")
+
+    def prune_backups(self):
+        keep = max(1, int(self.cfg["BACKUPS_KEEP"] or 3))
+        if not self.backups_dir.is_dir():
+            return
+        s = self.load()
+        protected = {s.get("snapshot"), (s.get("current") or {}).get("snapshot")}
+        snaps = sorted([p for p in self.backups_dir.iterdir() if p.is_dir() and (p / "SNAPSHOT.json").is_file()], key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in snaps[keep:]:
+            if str(p) not in protected:
+                shutil.rmtree(p, ignore_errors=True)
+        for p in self.backups_dir.glob("*.partial"):
+            shutil.rmtree(p, ignore_errors=True)
+
+    def prune_images(self, s):
+        keep = {self.ref(r) for r in (s.get("current"), s.get("previous")) if r}
+        for ref in self.docker.images(self.repo):
+            if ref not in keep:
+                self.docker.remove_image(ref)
+
+    # ---- health ---------------------------------------------------------------------------------------------------------------------
+    def _http_health(self):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.cfg["HEALTH_URL"], headers={"User-Agent": "jarvis-updater"}), timeout=5) as r:
+                json.loads(r.read(65536).decode("utf-8") or "{}")
+                return r.status == 200
+        except (OSError, ValueError, urllib.error.URLError):
+            return False
+
+    def _exec_health(self):
+        code = "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('PORT','8080'),timeout=4)"
+        return self.run([self.cfg["DOCKER"], "exec", self.cfg["CONTAINER"], "python3", "-c", code], timeout=20)[0] == 0
+
+    def wait_healthy(self, rel):
+        """Healthy = the container runs the expected image, has not restarted, and /api/health answered N times in a row."""
+        deadline = self.clock() + float(self.cfg["HEALTH_SECONDS"])
+        need, good = int(self.cfg["HEALTH_OK_IN_A_ROW"]), 0
+        while self.clock() < deadline:
+            ref, running = self.docker.running_image(self.cfg["CONTAINER"])
+            status = self.docker.health_status(self.cfg["CONTAINER"])
+            restarts = status.split("|")[1] if "|" in status else "0"
+            if ref == self.ref(rel) and running and restarts == "0" and self.health_probe():
+                good += 1
+                if good >= need:
+                    return True
+            else:
+                good = 0
+            self.sleep(float(self.cfg["HEALTH_INTERVAL"]))
+        return False
+
+    def start_release(self, rel):
+        self.docker.remove(self.cfg["CONTAINER"])
+        self.docker.start(self.cfg["CONTAINER"], self.ref(rel), self.container_args(rel))
+
+    def ensure_running(self, s=None):
+        s = s or self.load()
+        cur = s.get("current")
+        if not cur:
+            return False
+        ref, running = self.docker.running_image(self.cfg["CONTAINER"])
+        if ref == self.ref(cur) and running:
+            return True
+        if not self.docker.has_image(self.ref(cur)):
+            log("the current image is missing locally; trying to download it again")
+            self.docker.pull(self.ref(cur))
+        log("starting the current version %s" % cur["version"])
+        self.start_release(cur)
+        return True
+
+    # ---- the change itself --------------------------------------------------------------------------------------------------------
+    def upgrade(self, allow_same=False):
+        s = self.load()
+        if s["phase"] != IDLE:
+            raise UpdateError("An update is already in progress.")
+        mp, bp = self.manifests_dir / "available.json", self.manifests_dir / "available.json.bundle"
+        if not (mp.is_file() and bp.is_file()):
+            raise UpdateError("There is no checked update to install. Check for updates first.")
+        m = self.verify_manifest_bytes(mp.read_bytes(), bp.read_bytes())       # verified again: the file could have changed on disk
+        cur = s.get("current")
+        if cur and not allow_same and version_key(m["version"]) <= version_key(cur["version"]):
+            raise UpdateError("This version is already installed (or older), so nothing was changed.")
+        target = {"version": m["version"], "digest": m["digest"], "data_schema": m["data_schema"]}
+        return self._transition(s, "upgrade", target, pull=True)
+
+    def rollback(self):
+        s = self.load()
+        if s["phase"] != IDLE:
+            raise UpdateError("An update is already in progress.")
+        prev = s.get("previous")
+        if not prev:
+            raise UpdateError("There is no earlier version to go back to.")
+        if not self.docker.has_image(self.ref(prev)):
+            raise UpdateError("The earlier version is no longer on this unit.")
+        return self._transition(s, "rollback", dict(prev), pull=False)
+
+    def _transition(self, s, kind, target, pull):
+        old = s.get("current")
+        s.update({"kind": kind, "target": target, "old": old, "snapshot": None})
+        self.busy(True)
+        try:
+            self.journal(s, "verified")
+            if pull:
+                self.docker.pull(self.ref(target))
+                if self.ref(target) not in self.docker.repo_digests(self.ref(target)):
+                    raise UpdateError("The download did not match the expected fingerprint, so it was refused.")
+                self.journal(s, "pulled")
+                self.verifier.verify_image(self.ref(target))
+                self.journal(s, "image_verified")
+            snap = self.snapshot(old["version"] if old else "first-install")
+            self.journal(s, "snapshotted", snapshot=snap)
+            self.journal(s, "switching")
+            if kind == "rollback" and old and old.get("snapshot") and old.get("data_schema") != target.get("data_schema"):
+                self.restore(old["snapshot"])              # the data as it was before the newer version changed it
+            self.start_release(target)
+            crash_point("started")
+            self.journal(s, "health_check")
+            if not self.wait_healthy(target):
+                raise UpdateError("The new version did not start properly.")
+        except (UpdateError, OSError) as e:
+            log("%s failed: %s" % (kind, e))
+            return self._undo(s, str(e) if isinstance(e, UpdateError) else "A step failed (%s)." % type(e).__name__)
+        # Commit: one atomic write moves "current" to the new version.
+        target = dict(target, installed_at=iso(self.clock()), snapshot=s.get("snapshot"))
+        frm = old
+        if kind == "upgrade":
+            s["previous"] = old
+        else:
+            s["previous"] = dict(old) if old else None
+        s["current"] = target
+        s.update({"phase": IDLE, "target": None, "old": None, "kind": None, "progress": None})
+        self.history(s, kind, "ok", "Now on version %s." % target["version"], frm, target)
+        self.save(s)
+        self.busy(False)
+        crash_point("committed")
+        try:
+            self.prune_images(s)
+            self.prune_backups()
+        except Exception as e:       # tidying never undoes a good update
+            log("tidy-up skipped: %s" % type(e).__name__)
+        return s
+
+    def _undo(self, s, why, interrupted=False):
+        """Back to the last known-good version: stop the target, put the data back when the schema changed, start the old one."""
+        target, old, snap = s.get("target"), s.get("old"), s.get("snapshot")
+        kind = s.get("kind") or "upgrade"
+        if s.get("phase") in SAFE_PHASES and not interrupted:
+            # The running container was never touched.
+            s.update({"phase": IDLE, "target": None, "old": None, "kind": None, "progress": None})
+            self.history(s, kind, "refused", why, old, target)
+            self.save(s)
+            self.busy(False)
+            return s
+        self.busy(True)
+        self.journal(s, "rolling_back")
+        try:
+            if snap and target and old and (target.get("data_schema") != old.get("data_schema") or self.data_schema() != old.get("data_schema")):
+                self.restore(snap)
+            if old:
+                self.start_release(old)
+                ok = self.wait_healthy(old)
+            else:
+                self.docker.remove(self.cfg["CONTAINER"])     # a failed first install: nothing to go back to
+                ok = False
+            result = "rolled_back" if old else "failed"
+            detail = why + (" Went back to version %s." % old["version"] if old else " Nothing was installed.")
+            if old and not ok:
+                detail += " It is still starting up."
+        except (UpdateError, OSError) as e:
+            result, detail = "failed", why + " Going back also had a problem: " + (str(e) if isinstance(e, UpdateError) else type(e).__name__)
+        s.update({"phase": IDLE, "target": None, "old": None, "kind": None, "progress": None})
+        self.history(s, kind, result, detail, target, old)
+        self.save(s)
+        self.busy(False)
+        return s
+
+    def recover(self):
+        """Boot: finish whatever a power cut interrupted, then make sure the known-good version runs."""
+        s = self.load()
+        phase = s.get("phase", IDLE)
+        if phase != IDLE:
+            log("found an interrupted %s at '%s'; going back to the last version that worked" % (s.get("kind"), phase))
+            if phase in SAFE_PHASES:
+                s.update({"phase": IDLE, "target": None, "old": None, "kind": None, "progress": None})
+                self.history(s, "recover", "interrupted", "An update was interrupted before it changed anything.", None, s.get("current"))
+                self.save(s)
+            else:
+                s["phase"] = "switching"                  # anything from here on is undone the same way
+                self._undo(s, "An update was interrupted (power or restart).", interrupted=True)
+        self.busy(False)
+        try:
+            self.ensure_running()
+        except UpdateError as e:
+            log(str(e))
+        self.publish(self.load())
+        return self.load()
+
+    # ---- host files ----------------------------------------------------------------------------------------------------------------
+    def install_host(self):
+        s = self.load()
+        cur = s.get("current")
+        if not cur:
+            raise UpdateError("Nothing is installed yet.")
+        base = Path(self.cfg["HOST_DIR"])
+        short = cur["digest"].split(":")[1][:12]
+        dest = base / ("%s-%s" % (cur["version"], short))
+        if not dest.is_dir():
+            tmp = base / (dest.name + ".partial")
+            shutil.rmtree(tmp, ignore_errors=True)
+            base.mkdir(parents=True, exist_ok=True)
+            self.docker.copy_out(self.ref(cur), "/opt/jarvis/app", tmp)
+            if self.cfg["RUN_USER"] and os.geteuid() == 0:     # setup.sh --container runs as the wall user and writes generated files here
+                uid, gid = (int(x) for x in self.cfg["RUN_USER"].split(":"))
+                for dirpath, dirnames, filenames in os.walk(tmp):
+                    for n in [dirpath] + [os.path.join(dirpath, f) for f in dirnames + filenames]:
+                        os.lchown(n, uid, gid)
+            os.replace(tmp, dest)
+        link = base / "current"
+        tmp_link = base / ".current.tmp"
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink()
+        os.symlink(dest.name, tmp_link)
+        os.replace(tmp_link, link)
+        fsync_dir(base)
+        keep = {dest.name}
+        prev = s.get("previous")
+        if prev:
+            keep.add("%s-%s" % (prev["version"], prev["digest"].split(":")[1][:12]))
+        for p in base.iterdir():
+            if p.is_dir() and not p.is_symlink() and p.name not in keep:
+                shutil.rmtree(p, ignore_errors=True)
+        return str(link)
+
+    # ---- requests from the Settings screen ---------------------------------------------------------------------------------------------
+    def take_requests(self):
+        """Oldest first. Anything odd is deleted and ignored. The app can only ask for these fixed actions."""
+        out = []
+        if not self.requests_dir.is_dir():
+            return out
+        files = sorted([p for p in self.requests_dir.iterdir() if p.is_file() and p.suffix == ".json"], key=lambda p: p.stat().st_mtime)
+        for p in files:
+            try:
+                if p.stat().st_size > 4096:
+                    raise ValueError("too big")
+                r = json.loads(p.read_text(encoding="utf-8"))
+                action = r.get("action")
+                if action not in REQUEST_ACTIONS:
+                    raise ValueError("unknown action")
+                if action == "power" and r.get("arg") not in POWER_ACTIONS:
+                    raise ValueError("unknown power action")
+                out.append({"action": action, "arg": r.get("arg")})
+            except (OSError, ValueError, AttributeError):
+                log("ignored a bad request file")
+            finally:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        return out
+
+    def handle(self, req):
+        a = req["action"]
+        try:
+            if a == "check":
+                self.check()
+            elif a == "upgrade":
+                self.check()
+                if self.load().get("available"):
+                    self.upgrade()
+                    self.after_change()
+            elif a == "rollback":
+                self.rollback()
+                self.after_change()
+            elif a == "power":
+                self.run(["systemctl", "start", "--no-block", "jarvis-power-%s.service" % req["arg"]])
+        except UpdateError as e:
+            s = self.load()
+            self.history(s, a, "refused", str(e))
+            self.save(s)
+
+    def after_change(self):
+        try:
+            self.install_host()
+        except (UpdateError, OSError) as e:
+            log("host files not refreshed: %s" % e)
+
+    def daemon(self):
+        lock = open(self.dir / "lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.recover()
+        next_check = self.clock() + 120                     # first check two minutes after boot, then every CHECK_HOURS
+        while True:
+            for req in self.take_requests():
+                self.handle(req)
+            if self.clock() >= next_check:
+                s = self.check()
+                next_check = self.clock() + float(self.cfg["CHECK_HOURS"]) * 3600
+                if self.cfg.get("AUTO_UPGRADE") == "1" and s.get("available") and s.get("phase") == IDLE:
+                    cur = s.get("current")
+                    if not cur or version_key(s["available"]["version"]) > version_key(cur["version"]):
+                        self.handle({"action": "upgrade"})
+            self.sleep(float(self.cfg["REQUEST_POLL"]))
+
+
+def c_root(cfg):
+    return cfg["DATA_ROOT"].rstrip("/")
+
+
+def prepare_dirs(cfg):
+    d = Path(cfg["STATE_DIR"])
+    for sub, mode in (("", 0o700), ("public", 0o755), ("manifests", 0o700), ("requests", 0o770)):
+        p = d / sub if sub else d
+        p.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(p, mode)
+        except OSError:
+            pass
+    # The parent must let the app reach public/ and requests/ (it is mounted in, but the host path must be traversable for docker).
+    try:
+        os.chmod(d, 0o711)
+    except OSError:
+        pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Jarvis updater")
+    ap.add_argument("command", choices=["daemon", "recover", "check", "upgrade", "rollback", "status", "install-host"])
+    ap.add_argument("--conf", help="config file (default /etc/jarvis/updater.conf)")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.conf)
+    prepare_dirs(cfg)
+    u = Updater(cfg)
+    try:
+        if a.command == "daemon":
+            u.daemon()
+        elif a.command == "recover":
+            u.recover()
+        elif a.command == "check":
+            s = u.check()
+            if s.get("check_error"):
+                print(s["check_error"])
+                return 1
+            av = s.get("available") or {}
+            print("Newest release: %s" % av.get("version", "none"))
+        elif a.command == "upgrade":
+            s = u.upgrade()
+            last = s.get("last_result") or {}
+            print(last.get("detail", ""))
+            if last.get("result") != "ok":
+                return 1
+            u.after_change()
+        elif a.command == "rollback":
+            s = u.rollback()
+            last = s.get("last_result") or {}
+            print(last.get("detail", ""))
+            if last.get("result") != "ok":
+                return 1
+            u.after_change()
+        elif a.command == "status":
+            u.publish(u.load())
+            print((Path(cfg["STATE_DIR"]) / "public" / "status.json").read_text())
+        elif a.command == "install-host":
+            print(u.install_host())
+    except UpdateError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

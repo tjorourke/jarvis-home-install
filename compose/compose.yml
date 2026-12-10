@@ -1,0 +1,74 @@
+# Home Assistant, music and the speech services for the Jarvis wall unit. Official upstream images; nothing of the Jarvis app is here.
+# The Jarvis app container itself is NOT in this file: the host updater (jarvis-updater) runs it, pinned to a signed digest.
+#   sudo docker compose --env-file /etc/jarvis/env/jarvis.env -f /opt/jarvis/compose/compose.yml up -d
+# Every service keeps its data under /var/lib/jarvis on the host, so replacing a container never loses anything.
+# Speech models (Whisper, Piper) download into /var/lib/jarvis/models on first start, once.
+name: home-wall
+
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:${HA_VERSION:-stable}
+    container_name: homeassistant
+    privileged: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    network_mode: host
+    environment:
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - /var/lib/jarvis/homeassistant:/config
+      - /etc/localtime:/etc/localtime:ro
+      - /run/dbus:/run/dbus:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8123/manifest.json', timeout=8)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  music-assistant:
+    image: ghcr.io/music-assistant/server:${MA_VERSION:-stable}
+    container_name: music-assistant
+    restart: unless-stopped
+    network_mode: host
+    cap_add: [SYS_ADMIN, DAC_READ_SEARCH]
+    security_opt: [apparmor:unconfined]
+    devices:
+      - /dev/snd:/dev/snd
+    volumes:
+      - /var/lib/jarvis/music-assistant:/data
+
+  ytmusic-po-token:
+    image: brainicism/bgutil-ytdlp-pot-provider:${PO_TOKEN_VERSION:-latest}
+    container_name: ytmusic-po-token
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4416:4416"
+
+  whisper:
+    image: rhasspy/wyoming-whisper:${WHISPER_VERSION:-latest}
+    container_name: wyoming-whisper
+    restart: unless-stopped
+    command: ["--model", "${WHISPER_MODEL:-base-int8}", "--language", "en", "--initial-prompt", "${WHISPER_INITIAL_PROMPT:-}"]
+    ports:
+      - "127.0.0.1:10300:10300"
+    volumes:
+      - /var/lib/jarvis/models/whisper:/data
+
+  openwakeword:
+    image: rhasspy/wyoming-openwakeword:${OWW_VERSION:-latest}
+    container_name: wyoming-openwakeword
+    restart: unless-stopped
+    command: ["--preload-model", "${WAKE_MODEL:-hey_jarvis}"]
+    ports:
+      - "127.0.0.1:10400:10400"
+
+  piper:
+    image: rhasspy/wyoming-piper:${PIPER_VERSION:-latest}
+    container_name: wyoming-piper
+    restart: unless-stopped
+    command: ["--voice", "${PIPER_VOICE:-en_GB-alba-medium}"]
+    ports:
+      - "127.0.0.1:10200:10200"
+    volumes:
+      - /var/lib/jarvis/models/piper:/data

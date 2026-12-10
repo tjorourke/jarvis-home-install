@@ -1,0 +1,25 @@
+# Jarvis updater: at boot it finishes or undoes any update a power cut interrupted and makes sure the known-good app version runs,
+# then it serves the Settings screen's requests (check, upgrade, roll back, power) and checks for signed releases every few hours.
+# Runs as root on the host, never inside the app container. Installed by install.sh from github.com/tjorourke/jarvis-home-install.
+[Unit]
+Description=Jarvis updater (signed app releases, rollback, boot recovery)
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/jarvis/jarvis-updater daemon
+Restart=always
+RestartSec=10
+# Long enough to finish a health check before a stop; a stop mid-change is recovered at the next start anyway.
+TimeoutStopSec=120
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+ProtectHome=read-only
+PrivateTmp=yes
+RuntimeDirectory=jarvis
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target
