@@ -49,7 +49,7 @@ services:
     image: rhasspy/wyoming-whisper:${WHISPER_VERSION:-latest}
     container_name: wyoming-whisper
     restart: unless-stopped
-    command: ["--model", "${WHISPER_MODEL:-base-int8}", "--language", "en", "--initial-prompt", "${WHISPER_INITIAL_PROMPT:-}"]
+    command: ["--model", "${WHISPER_MODEL:-base-int8}", "--language", "en", "--initial-prompt", "${WHISPER_INITIAL_PROMPT:-}", "--beam-size", "${WHISPER_BEAM_SIZE:-1}", "--cpu-threads", "4"]
     ports:
       - "127.0.0.1:10300:10300"
     volumes:
