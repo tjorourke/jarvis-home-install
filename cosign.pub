@@ -1,3 +1,4 @@
-# PLACEHOLDER: no release signing key has been generated yet.
-# Replace this whole file with the public key from `cosign generate-key-pair` (cosign.pub), then commit it.
-# Until then every wall unit refuses every release, which is the safe default.
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETKtPciGiVzWijZM7zVJwoWUyTIR6
+6SkQacgy+DtusOeRonf+Wk9U/FrZza5r5mHjpWWr7Cd7fXmR6mrCrTdUtw==
+-----END PUBLIC KEY-----

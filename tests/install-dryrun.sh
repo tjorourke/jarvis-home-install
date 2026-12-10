@@ -21,7 +21,11 @@ chmod +x /fake/*
 export PATH=/fake:$PATH SUDO_USER=pi JARVIS_GHCR_TOKEN=fake-test-token
 cp -r /src /tmp/inst
 bash /tmp/inst/install.sh >/tmp/run1.log 2>&1 || { cat /tmp/run1.log; exit 1; }
-grep -q "no release signing key has been published yet" /tmp/run1.log || { echo "placeholder key not reported"; exit 1; }
+if grep -q PLACEHOLDER /src/cosign.pub; then
+  grep -q "no release signing key has been published yet" /tmp/run1.log || { echo "placeholder key not reported"; exit 1; }
+else
+  ! grep -q "no release signing key has been published yet" /tmp/run1.log || { echo "real key reported as placeholder"; exit 1; }
+fi
 grep -q "fake-test-token" /tmp/run1.log /tmp/docker-calls && { echo "TOKEN PRINTED"; exit 1; }
 stat -c "%U:%G %a %n" /var/lib/jarvis /var/lib/jarvis/state /var/lib/jarvis/data /etc/jarvis/env /etc/jarvis/env/jarvis.env /etc/jarvis/cosign.pub /var/lib/jarvis/updater/requests /var/lib/jarvis/updater/public /usr/local/lib/jarvis/jarvis-updater /root/.docker/config.json
 [ "$(stat -c %a /etc/jarvis/env/jarvis.env)" = 600 ] && [ "$(stat -c %U /etc/jarvis/env/jarvis.env)" = pi ]
