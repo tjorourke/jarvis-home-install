@@ -161,6 +161,19 @@ class FirstInstallAndUpgrade(Base):
         j = self.u.journal()
         self.assertEqual((j["phase"], j["current"]["version"], j["previous"]), ("idle", "1.0.0", None))
 
+    def test_board_name_is_mounted_read_only_when_the_host_has_one(self):
+        model = self.u.t / "model"
+        model.write_bytes(b"Raspberry Pi 5 Model B Rev 1.0\x00")
+        self.u.env["JARVIS_UPDATER_DEVICE_MODEL"] = str(model)
+        self.u.install_v1(self)
+        args = " ".join(self.u.docker()["containers"]["jarvis"]["args"])
+        self.assertIn("%s:/run/jarvis-host/device-model:ro" % os.path.realpath(model), args)
+
+    def test_no_board_name_mount_when_the_host_has_none(self):
+        self.u.env["JARVIS_UPDATER_DEVICE_MODEL"] = str(self.u.t / "missing")
+        self.u.install_v1(self)
+        self.assertNotIn("/run/jarvis-host/device-model", " ".join(self.u.docker()["containers"]["jarvis"]["args"]))
+
     def test_upgrade_then_status_shows_no_update(self):
         self.u.install_v1(self)
         self.u.release("1.1.0", 2)

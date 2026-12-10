@@ -111,6 +111,12 @@ main() {
     printf '# Jarvis settings and secrets. Fill these in yourself; nothing here is ever printed or sent anywhere.\n# Settings > Connections on the wall also saves keys here.\n' >"$ENV_FILE"
     ok "created $ENV_FILE (empty; the next steps add the setting names)"
   fi
+  # The app runs in a container, where the board name (/proc/device-tree/model) cannot be seen: on a Pi, say so in the settings, once.
+  # Without it the app treats the unit as a test laptop and keeps to the free voice. JARVIS_DEVICE_MODEL_FILE is for tests only.
+  if tr -d '\0' <"${JARVIS_DEVICE_MODEL_FILE:-/proc/device-tree/model}" 2>/dev/null | grep -qi "raspberry pi" && ! grep -q '^JARVIS_DEVICE=' "$ENV_FILE"; then
+    echo "JARVIS_DEVICE=pi" >>"$ENV_FILE"
+    ok "marked this unit as a Raspberry Pi in $ENV_FILE (JARVIS_DEVICE=pi)"
+  fi
   chown "$WALL_UID:$WALL_GID" "$ENV_FILE"; chmod 0600 "$ENV_FILE"
   # Older host scripts look under /opt/jarvis: point them at the real places.
   for pair in ".env:$ENV_FILE" "data:$ROOT/data" "state:$ROOT/state" "profiles:$ROOT/profiles"; do

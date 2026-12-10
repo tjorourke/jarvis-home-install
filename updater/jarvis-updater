@@ -68,6 +68,7 @@ DEFAULTS = {
     "RUN_USER": "",                             # uid:gid of the wall user (needed to reach its PipeWire for the microphone)
     "PULSE": "1",                               # mount the wall user's PipeWire/Pulse socket
     "READ_ONLY": "1",
+    "DEVICE_MODEL": "/proc/device-tree/model",  # the board name; mounted read-only so the app can tell it is on a Pi (no /proc/device-tree inside)
     "TZ": "Europe/London",
     "HEALTH_URL": "http://127.0.0.1:8080/api/health",
     "HEALTH_MODE": "http",                      # http: ask HEALTH_URL from the host. exec: ask from inside the container (bridge networks)
@@ -435,6 +436,8 @@ class Updater:
                 (root + "/state", root + "/state", "rw"), (root + "/data", root + "/data", "rw"), (root + "/profiles", root + "/profiles", "rw"),
                 (str(self.public_dir), "/run/jarvis-updater/public", "ro"), (str(self.requests_dir), "/run/jarvis-updater/requests", "rw"),
                 (c["RUN_DIR"], "/run/jarvis", "rw")]
+        if c["DEVICE_MODEL"] and os.path.isfile(c["DEVICE_MODEL"]):
+            vols.append((os.path.realpath(c["DEVICE_MODEL"]), "/run/jarvis-host/device-model", "ro"))
         if c["PULSE"] == "1" and c["RUN_USER"]:
             uid = c["RUN_USER"].split(":")[0]
             pulse = "/run/user/%s/pulse" % uid

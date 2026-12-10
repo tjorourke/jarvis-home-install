@@ -18,7 +18,8 @@ F
 printf "#!/bin/sh\necho \"systemctl \$*\" >>/tmp/systemctl-calls\n" >/fake/systemctl
 printf "#!/bin/sh\nexit 0\n" >/fake/loginctl
 chmod +x /fake/*
-export PATH=/fake:$PATH SUDO_USER=pi JARVIS_GHCR_TOKEN=fake-test-token
+printf "Raspberry Pi 5 Model B Rev 1.0\\0" >/fake/model
+export PATH=/fake:$PATH SUDO_USER=pi JARVIS_GHCR_TOKEN=fake-test-token JARVIS_DEVICE_MODEL_FILE=/fake/model
 cp -r /src /tmp/inst
 bash /tmp/inst/install.sh >/tmp/run1.log 2>&1 || { cat /tmp/run1.log; exit 1; }
 if grep -q PLACEHOLDER /src/cosign.pub; then
@@ -33,6 +34,7 @@ stat -c "%U:%G %a %n" /var/lib/jarvis /var/lib/jarvis/state /var/lib/jarvis/data
 [ "$(readlink /opt/jarvis/.env)" = /etc/jarvis/env/jarvis.env ]
 /usr/local/bin/cosign version | grep -q v3.0.6
 grep -q "^RUN_USER=1000:1000" /etc/jarvis/updater.conf
+[ "$(grep -c "^JARVIS_DEVICE=pi$" /etc/jarvis/env/jarvis.env)" = 1 ] || { echo "JARVIS_DEVICE=pi not written once"; exit 1; }
 grep -q "compose --env-file /etc/jarvis/env/jarvis.env -f /opt/jarvis/compose/compose.yml up -d" /tmp/docker-calls
 grep -q "enable --now jarvis-updater.service" /tmp/systemctl-calls
 python3 /usr/local/lib/jarvis/jarvis-updater status | python3 -c "import json,sys; s=json.load(sys.stdin); assert s[\"current\"] is None and not s[\"busy\"], s"
@@ -42,6 +44,7 @@ before="$(find /var/lib/jarvis /etc/jarvis /opt/jarvis -printf "%p %U %G %m\n" |
 bash /tmp/inst/install.sh >/tmp/run2.log 2>&1 || { cat /tmp/run2.log; exit 1; }
 after="$(find /var/lib/jarvis /etc/jarvis /opt/jarvis -printf "%p %U %G %m\n" | sort | md5sum)"
 grep -q "# my edit" /etc/jarvis/updater.conf
+[ "$(grep -c "^JARVIS_DEVICE=" /etc/jarvis/env/jarvis.env)" = 1 ] || { echo "JARVIS_DEVICE written twice"; exit 1; }
 grep -q "already signed in to ghcr.io" /tmp/run2.log
 grep -q "cosign v3.0.6 already installed" /tmp/run2.log
 [ "$before" = "$after" ] || { echo "second run changed files or modes"; exit 1; }
